@@ -47,6 +47,43 @@ def available(name: str = ATTR_NAME) -> bool:
     return (attr_dir(name) / "current_value").exists()
 
 
+def list_attributes() -> list[str]:
+    """All firmware attribute names the driver exposes."""
+    root = BASE / "attributes"
+    try:
+        return sorted(
+            child.name
+            for child in root.iterdir()
+            if (child / "current_value").exists()
+        )
+    except OSError:
+        return []
+
+
+def find_attribute(*candidates: str) -> str | None:
+    """Resolve a BIOS attribute by exact or normalised-name match.
+
+    HP firmware revisions vary capitalisation/punctuation in attribute
+    names (e.g. "Backlit keyboard timeout" vs "Backlit Keyboard
+    Timeout"); an exact-name-only lookup would silently hide the
+    control.  Candidates are tried in order, first exact, then by
+    alphanumeric-normalised equality.
+    """
+    names = list_attributes()
+    for candidate in candidates:
+        if candidate in names:
+            return candidate
+    def norm(text: str) -> str:
+        return "".join(ch for ch in text.lower() if ch.isalnum())
+
+    by_norm = {norm(name): name for name in names}
+    for candidate in candidates:
+        found = by_norm.get(norm(candidate))
+        if found:
+            return found
+    return None
+
+
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace").strip()
 
@@ -80,11 +117,19 @@ def _auth_password_file() -> Path | None:
     auth = BASE / "authentication"
     if not auth.is_dir():
         return None
+    candidates = []
     for child in sorted(auth.iterdir()):
         pw = child / "current_password"
         if pw.exists():
+            candidates.append(pw)
+    if not candidates:
+        return None
+    # Prefer the admin/setup password slot over e.g. a user password
+    # slot when the firmware exposes several.
+    for pw in candidates:
+        if "admin" in pw.parent.name.lower() or "setup" in pw.parent.name.lower():
             return pw
-    return None
+    return candidates[0]
 
 
 def _password_is_set(pw_file: Path) -> bool:
@@ -112,7 +157,16 @@ def set_value(value: str, name: str = ATTR_NAME) -> None:
     password_written = False
     try:
         if pw_file is not None and _password_is_set(pw_file):
-            pw = getpass.getpass("BIOS Setup jelszó: ")
+            try:
+                pw = getpass.getpass("BIOS Setup jelszó: ")
+            except (EOFError, OSError) as exc:
+                # pkexec/GUI launch has no tty to prompt on; fail with a
+                # clear message instead of a traceback.
+                raise PermissionError(
+                    "BIOS Setup jelszó van beállítva, de itt nem kérhető "
+                    "be (nincs terminál). Futtasd terminálból: "
+                    "sudo python3 bios_battery_mint.py --set <érték>"
+                ) from exc
             pw_file.write_text(pw, encoding="utf-8")
             password_written = True
         try:
@@ -147,7 +201,7 @@ def main() -> int:
               "ls /sys/class/firmware-attributes/", file=sys.stderr)
         return 1
 
-    if args.set:
+    if args.set is not None:
         try:
             set_value(args.set, args.attr)
         except (ValueError, PermissionError, OSError) as exc:

@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 import glob
+import html
 import os
 import re
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QLibraryInfo, Qt, QTimer
 from PyQt6.QtGui import (
     QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen
 )
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSlider,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider,
     QStackedWidget, QStyle, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget
 )
 
@@ -167,6 +171,18 @@ APP_NAME = "HP Control Center (Mint)"
 DATA_DIR = os.path.expanduser("~/.local/share/hp-control-center-mint")
 ALS_SERVICE = "hp-control-mint-als-brightness.service"
 
+# A segédmodulok forrásból és telepített helyről is elérhetők legyenek.
+for _module_dir in (os.path.dirname(os.path.abspath(__file__)), DATA_DIR):
+    if _module_dir not in sys.path:
+        sys.path.insert(0, _module_dir)
+from async_tasks_mint import (
+    CallableWorker,
+    LatestValueDebouncer,
+    RefreshGate,
+    apply_qt_platform_fallback,
+    run_command_sync,
+)
+
 
 def helper_path(filename):
     """Segédmodul keresése: forráskönyvtárban, majd a telepített adatmappában."""
@@ -186,11 +202,9 @@ def os_pretty_name():
 
 
 def run_cmd(cmd, timeout=3):
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return res.returncode, res.stdout.strip(), res.stderr.strip()
-    except Exception as e:
-        return -1, "", str(e)
+    """Külső parancs futtatása; KIZÁRÓLAG háttérszálból hívható."""
+    rc, out, err, _timed_out = run_command_sync(cmd, timeout=timeout)
+    return rc, out, err
 
 
 def read_file(path, default=None):
@@ -206,27 +220,65 @@ def find_battery():
     return bats[0] if bats else None
 
 
+_CPU_TEMP_PATH = None
+_NVME_TEMP_PATH = None
+_BACKLIGHT_PATH = None
+_DISK_CACHE = (0.0, "N/A")
+
+
+def _cached_sysfs_value(path):
+    val = read_file(path) if path else None
+    return int(val) / 1000.0 if val and val.lstrip("-").isdigit() else None
+
+
 def get_cpu_temp_val():
-    for tz in glob.glob("/sys/class/thermal/thermal_zone*"):
+    global _CPU_TEMP_PATH
+    value = _cached_sysfs_value(_CPU_TEMP_PATH)
+    if value is not None:
+        return value
+    for tz in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
         if read_file(os.path.join(tz, "type")) == "x86_pkg_temp":
-            val = read_file(os.path.join(tz, "temp"))
-            if val and val.isdigit():
-                return int(val) / 1000.0
-    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+            _CPU_TEMP_PATH = os.path.join(tz, "temp")
+            return _cached_sysfs_value(_CPU_TEMP_PATH)
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         if read_file(os.path.join(hw, "name")) in ("coretemp", "k10temp", "zenpower"):
-            val = read_file(os.path.join(hw, "temp1_input"))
-            if val and val.isdigit():
-                return int(val) / 1000.0
+            _CPU_TEMP_PATH = os.path.join(hw, "temp1_input")
+            return _cached_sysfs_value(_CPU_TEMP_PATH)
     return None
 
 
 def get_nvme_temp():
-    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
-        if read_file(os.path.join(hw, "name")) == "nvme":
-            val = read_file(os.path.join(hw, "temp1_input"))
-            if val and val.isdigit():
-                return f"{int(val) / 1000.0:.1f} °C"
-    return "N/A"
+    global _NVME_TEMP_PATH
+    value = _cached_sysfs_value(_NVME_TEMP_PATH)
+    if value is None:
+        for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            if read_file(os.path.join(hw, "name")) == "nvme":
+                _NVME_TEMP_PATH = os.path.join(hw, "temp1_input")
+                value = _cached_sysfs_value(_NVME_TEMP_PATH)
+                break
+    return f"{value:.1f} °C" if value is not None else "N/A"
+
+
+_FAN_PATH = None
+
+
+def get_fan_rpm():
+    """Ventilátor-fordulatszám hwmonból (hp_wmi), ha elérhető."""
+    global _FAN_PATH
+    value = read_file(_FAN_PATH) if _FAN_PATH else None
+    if value is None or not value.lstrip("-").isdigit():
+        _FAN_PATH = None
+        for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            if read_file(os.path.join(hw, "name")) in ("hp_wmi", "hp"):
+                for fan in sorted(glob.glob(os.path.join(hw, "fan*_input"))):
+                    _FAN_PATH = fan
+                    value = read_file(fan)
+                    break
+            if _FAN_PATH:
+                break
+    if value is not None and value.lstrip("-").isdigit():
+        return f"{int(value)} RPM"
+    return None
 
 
 def get_ram_usage():
@@ -246,19 +298,28 @@ def get_ram_usage():
 
 
 def get_disk_usage():
+    global _DISK_CACHE
+    now = time.monotonic()
+    if now - _DISK_CACHE[0] < 30:
+        return _DISK_CACHE[1]
     try:
         total, used, free = shutil.disk_usage("/")
         gb = 1024 ** 3
-        return f"{free / gb:.1f} GB szabad / {total / gb:.0f} GB ({(used / total) * 100:.0f}% foglalt)"
+        result = f"{free / gb:.1f} GB szabad / {total / gb:.0f} GB ({(used / total) * 100:.0f}% foglalt)"
     except Exception:
-        return "N/A"
+        result = "N/A"
+    _DISK_CACHE = (now, result)
+    return result
 
 
 def get_uptime():
     raw = read_file("/proc/uptime")
     if not raw:
         return "N/A"
-    secs = int(float(raw.split()[0]))
+    try:
+        secs = int(float(raw.split()[0]))
+    except (ValueError, IndexError):
+        return "N/A"
     days, rem = divmod(secs, 86400)
     hours, rem = divmod(rem, 3600)
     mins, _ = divmod(rem, 60)
@@ -275,9 +336,11 @@ def get_wifi_info():
     if rc == 0:
         for line in out.splitlines():
             if line.startswith("yes:"):
-                parts = line.split(":")
-                if len(parts) >= 3:
-                    return f"{parts[1]} ({parts[2]}%)"
+                # nmcli -t escapes ':' inside SSIDs as '\:'.
+                match = re.match(r"yes:(.*):(\d+)$", line)
+                if match:
+                    ssid = match.group(1).replace("\\:", ":")
+                    return f"{ssid or 'Rejtett hálózat'} ({match.group(2)}%)"
     return "Nincs csatlakoztatva"
 
 
@@ -305,24 +368,70 @@ def set_power_profile_dbus(profile):
     return rc == 0, err
 
 
+def _preferred_backlight_path():
+    """Natív driver háttérvilágítása az acpi_video eszköz előtt.
+
+    Így az olvasás (sysfs), a csúszka és az ALS automatika ugyanazt
+    az eszközt használja akkor is, ha több backlight eszköz van.
+    """
+    global _BACKLIGHT_PATH
+    if _BACKLIGHT_PATH and os.path.isdir(_BACKLIGHT_PATH):
+        return _BACKLIGHT_PATH
+    paths = sorted(glob.glob("/sys/class/backlight/*"))
+    chosen = None
+    for prefix in ("intel_backlight", "amdgpu_bl", "nvidia_"):
+        for path in paths:
+            if os.path.basename(path).startswith(prefix):
+                chosen = path
+                break
+        if chosen:
+            break
+    if chosen is None:
+        for path in paths:
+            if not os.path.basename(path).startswith("acpi_video"):
+                chosen = path
+                break
+    if chosen is None and paths:
+        chosen = paths[0]
+    _BACKLIGHT_PATH = chosen
+    return chosen
+
+
 def get_screen_brightness():
-    bl = sorted(glob.glob("/sys/class/backlight/*"))
-    if bl:
-        c = read_file(os.path.join(bl[0], "brightness"))
-        m = read_file(os.path.join(bl[0], "max_brightness"))
+    backlight = _preferred_backlight_path()
+    if backlight:
+        c = read_file(os.path.join(backlight, "brightness"))
+        m = read_file(os.path.join(backlight, "max_brightness"))
         if c and m and c.isdigit() and m.isdigit() and int(m) > 0:
             return int(round((int(c) / int(m)) * 100)), int(m)
     rc, out, _ = run_cmd(["brightnessctl", "-m"])
     if rc == 0 and out:
         # brightnessctl -m: eszköz,osztály,aktuális,százalék%,max
-        parts = out.splitlines()[0].split(",")
-        if len(parts) >= 5 and parts[3].rstrip("%").isdigit():
-            return int(parts[3].rstrip("%")), int(parts[4]) if parts[4].isdigit() else None
+        # Csak a backlight osztályú sor érdekel (a LED-ek nem).
+        for line in out.splitlines():
+            parts = line.split(",")
+            if (
+                len(parts) >= 5
+                and parts[1] == "backlight"
+                and parts[3].rstrip("%").isdigit()
+            ):
+                return (
+                    int(parts[3].rstrip("%")),
+                    int(parts[4]) if parts[4].isdigit() else None,
+                )
     return None, None
 
 
 def set_screen_brightness(percent, max_val=None):
-    run_cmd(["brightnessctl", "set", f"{percent}%"])
+    """Háttérszálból hívandó; (rc, hiba) eredménnyel tér vissza."""
+    percent = max(0, min(100, int(percent)))
+    cmd = ["brightnessctl"]
+    backlight = _preferred_backlight_path()
+    if backlight:
+        cmd += ["-d", os.path.basename(backlight)]
+    cmd += ["set", f"{percent}%"]
+    rc, out, err = run_cmd(cmd, timeout=5)
+    return rc, err or out
 
 
 def get_kbd_backlight():
@@ -345,7 +454,8 @@ def get_kbd_backlight():
 
 
 def set_kbd_backlight(level):
-    run_cmd([
+    """Háttérszálból hívandó."""
+    return run_cmd([
         "busctl", "call", "org.freedesktop.UPower",
         "/org/freedesktop/UPower/KbdBacklight",
         "org.freedesktop.UPower.KbdBacklight", "SetBrightness", "i", str(level)
@@ -367,6 +477,66 @@ def get_audio_sinks():
                 sinks.append((cur_name, desc))
                 cur_name = None
     return sinks, (default_sink if rc_def == 0 else "")
+
+
+def _probe_wifi_radio():
+    rc, out, _ = run_cmd(["nmcli", "radio", "wifi"], timeout=3)
+    return rc == 0 and out.lower() == "enabled"
+
+
+def _probe_bluetooth():
+    rc, out, _ = run_cmd(["bluetoothctl", "show"], timeout=3)
+    return rc == 0 and "Powered: yes" in out
+
+
+def _probe_mic_muted():
+    rc, out, _ = run_cmd(
+        ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], timeout=3
+    )
+    return rc == 0 and "MUTED" in out
+
+
+def _probe_als_active():
+    rc, out, _ = run_cmd(
+        ["systemctl", "--user", "is-active", ALS_SERVICE], timeout=3
+    )
+    return rc == 0 and out == "active"
+
+
+def collect_slow_snapshot():
+    """Minden subprocess-alapú állapot egy háttérszálon, párhuzamosan.
+
+    A korábbi kód ezeket 2-6 másodpercenként sorban, a GUI-szálon futtatta:
+    egyetlen lassú bluetoothctl/nmcli/pactl/busctl hívás is több másodpercre
+    lefagyasztotta az ablakot, több lassú hívás pedig tízmásodperces
+    "not responding" állapotot okozott.
+    """
+    probes = {
+        "wifi_on": _probe_wifi_radio,
+        "bt_on": _probe_bluetooth,
+        "mic_muted": _probe_mic_muted,
+        "brightness": get_screen_brightness,
+        "als_active": _probe_als_active,
+        "kbd": get_kbd_backlight,
+        "audio": get_audio_sinks,
+        "wifi_info": get_wifi_info,
+        "local_ip": get_local_ip,
+        "power_profile": get_power_profile,
+    }
+    result = {}
+    pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="hp-probe")
+    try:
+        futures = {key: pool.submit(func) for key, func in probes.items()}
+        for key, future in futures.items():
+            try:
+                result[key] = future.result(timeout=8)
+            except Exception:
+                result[key] = None
+    finally:
+        # wait=False: egy beragadt probe nem tarthatja fogva a
+        # frissítési kaput és a kilépést a saját timeoutján túl.
+        pool.shutdown(wait=False)
+    return result
 
 
 class MiniGraphWidget(QWidget):
@@ -411,6 +581,8 @@ class MiniGraphWidget(QWidget):
 
         gx, gy = rect.left() + 8, rect.top() + 28
         gw, gh = rect.width() - 16, rect.height() - 36
+        if gw <= 0 or gh <= 0:
+            return
         lo = min(self.min_y, min(self.values))
         hi = max(self.max_y, max(self.values) * 1.1)
         if hi <= lo:
@@ -451,49 +623,59 @@ class MiniGraphWidget(QWidget):
         p.drawPath(line_path)
 
 
-class UpdateCheckThread(QThread):
-    result_ready = pyqtSignal(str)
-
-    def run(self):
-        lines = ["=== HP BIOS / FIRMWARE (fwupd) ==="]
-        if shutil.which("fwupdmgr"):
-            rc, out, err = run_cmd(["fwupdmgr", "get-updates"], timeout=30)
-            txt = (out or err).strip()
-            if rc == 2 or "No upgrades" in txt or not txt:
-                lines.append("Nincs elérhető BIOS/firmware frissítés.")
-            else:
-                lines.append(txt)
+def collect_updates():
+    """Frissítés-ellenőrzés háttérszálon; nem módosít semmit."""
+    lines = ["=== HP BIOS / FIRMWARE (fwupd) ==="]
+    if shutil.which("fwupdmgr"):
+        rc, out, err = run_cmd(["fwupdmgr", "get-updates"], timeout=30)
+        txt = (out or err).strip()
+        if rc == 2 or "No upgrades" in txt or not txt:
+            lines.append("Nincs elérhető BIOS/firmware frissítés.")
         else:
-            lines.append("A fwupdmgr nem található (fwupd csomag).")
+            lines.append(txt)
+    else:
+        lines.append("A fwupdmgr nem található (fwupd csomag).")
 
-        lines.append("\n=== RENDSZERFRISSÍTÉSEK (APT / Linux Mint) ===")
-        lines.append("(A helyi csomaglisták alapján; ha régen frissültek, "
-                     "előbb frissíts a Mint Frissítéskezelőben.)")
-        rc, out, err = run_cmd(["apt", "list", "--upgradable"], timeout=60)
-        pkgs = [l for l in out.splitlines()
-                if l.strip() and not l.startswith("Listing")]
-        if not pkgs:
-            lines.append("Nincs frissíthető csomag a helyi listák szerint.")
+    lines.append("\n=== RENDSZERFRISSÍTÉSEK (APT / Linux Mint) ===")
+    lines.append(
+        "(A helyi csomaglisták alapján; ha régen frissültek, "
+        "előbb frissíts a Mint Frissítéskezelőben.)"
+    )
+    rc, out, err = run_cmd(["apt", "list", "--upgradable"], timeout=60)
+    # A csomagsorok "név/suite verzió arch [upgradable from: ...]"
+    # alakúak; a lokalizált fejlécsorban nincs "/", így nyelvtől
+    # függetlenül kiszűrhető.
+    pkgs = [
+        line for line in out.splitlines()
+        if line.strip() and "/" in line
+    ]
+    if rc != 0:
+        lines.append(f"APT ellenőrzési hiba: {err or out or rc}")
+    elif not pkgs:
+        lines.append("Nincs frissíthető csomag a helyi listák szerint.")
+    else:
+        lines.append(f"{len(pkgs)} frissíthető csomag található:")
+        lines.extend(pkgs[:25])
+        if len(pkgs) > 25:
+            lines.append(f"... és még {len(pkgs) - 25} csomag.")
+
+    lines.append("\n=== FLATPAK ALKALMAZÁSOK ===")
+    if shutil.which("flatpak"):
+        rc, out, err = run_cmd(
+            ["flatpak", "remote-ls", "--updates",
+             "--columns=application,version"],
+            timeout=30,
+        )
+        fp_lines = [line for line in out.splitlines() if line.strip()]
+        if rc != 0:
+            lines.append(f"Flatpak ellenőrzési hiba: {err or out or rc}")
+        elif not fp_lines:
+            lines.append("Minden Flatpak alkalmazás naprakész.")
         else:
-            lines.append(f"{len(pkgs)} frissíthető csomag található:")
-            lines.extend(pkgs[:25])
-            if len(pkgs) > 25:
-                lines.append(f"... és még {len(pkgs) - 25} csomag.")
-
-        lines.append("\n=== FLATPAK ALKALMAZÁSOK ===")
-        if shutil.which("flatpak"):
-            rc, out, err = run_cmd(
-                ["flatpak", "remote-ls", "--updates",
-                 "--columns=application,version"], timeout=30)
-            fp_lines = [l for l in out.splitlines() if l.strip()]
-            if not fp_lines:
-                lines.append("Minden Flatpak alkalmazás naprakész.")
-            else:
-                lines.extend(fp_lines)
-        else:
-            lines.append("A Flatpak nincs telepítve.")
-
-        self.result_ready.emit("\n".join(lines))
+            lines.extend(fp_lines)
+    else:
+        lines.append("A Flatpak nincs telepítve.")
+    return "\n".join(lines)
 
 
 def make_card(title=None):
@@ -509,9 +691,6 @@ def make_card(title=None):
     return card, lay
 
 
-import sys as _sys
-_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-_sys.path.insert(0, DATA_DIR)
 from biometrics_mint import BiometricsWidget
 try:
     import bios_battery_mint as bios_battery
@@ -528,6 +707,20 @@ class HPControlCenter(QMainWindow):
         self.screen_max_brightness = None
         self.kbd_max = None
         self.tick_count = 0
+        self._workers = set()
+        self._refresh_gate = RefreshGate()
+        self._action_running = False
+        self._brightness_debouncer = LatestValueDebouncer(delay=0.25)
+        self._brightness_timer = QTimer(self)
+        self._brightness_timer.setSingleShot(True)
+        self._brightness_timer.timeout.connect(self._apply_pending_brightness)
+        self._slow_snapshot = {}
+        self._last_cpu_str = "N/A"
+        self.biometrics_widget = None
+        self._update_check_running = False
+        self._current_profile = None
+        self._current_kbd_idx = None
+        self._bios_current = {}
 
         icon = QIcon.fromTheme("preferences-system-power")
         if icon.isNull():
@@ -559,12 +752,23 @@ class HPControlCenter(QMainWindow):
         self.stack = QStackedWidget()
         self.nav_buttons = []
 
+        self.biometrics_widget = BiometricsWidget()
+
+        def scrollable(widget):
+            # Kis ablak / nagy skálázás esetén a tartalom görgethető,
+            # nem vágódik le elérhetetlenül.
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.Shape.NoFrame)
+            area.setWidget(widget)
+            return area
+
         pages = [
-            ("Áttekintés", "preferences-desktop-display", self.build_overview_page()),
-            ("Akku és Teljesítmény", "battery", self.build_power_page()),
-            ("Hardver és Szenzorok", "computer", self.build_hardware_page()),
-            ("Biometria", "security-high", BiometricsWidget()),
-            ("Frissítések", "system-software-update", self.build_updates_page()),
+            ("Áttekintés", "preferences-desktop-display", scrollable(self.build_overview_page())),
+            ("Akku és Teljesítmény", "battery", scrollable(self.build_power_page())),
+            ("Hardver és Szenzorok", "computer", scrollable(self.build_hardware_page())),
+            ("Biometria", "security-high", scrollable(self.biometrics_widget)),
+            ("Frissítések", "system-software-update", scrollable(self.build_updates_page())),
         ]
         for idx, (label, icon_name, widget) in enumerate(pages):
             btn = QPushButton(f"  {label}")
@@ -582,6 +786,10 @@ class HPControlCenter(QMainWindow):
         self.side_status = QLabel("Betöltés...")
         self.side_status.setProperty("class", "Muted")
         side_lay.addWidget(self.side_status)
+        self.operation_status = QLabel("")
+        self.operation_status.setProperty("class", "Muted")
+        self.operation_status.setWordWrap(True)
+        side_lay.addWidget(self.operation_status)
 
         root_lay.addWidget(sidebar)
         root_lay.addWidget(self.stack, 1)
@@ -589,7 +797,9 @@ class HPControlCenter(QMainWindow):
         self.switch_page(0)
         self.init_tray(icon)
 
-        # Két időzítő: aktív ablaknál 2 mp, tálcán 15 mp (csak sysfs, 0 alfolyamat!)
+        # Aktív ablaknál 2 mp-es sysfs-frissítés; a subprocess-alapú
+        # állapotok külön, 10 mp-es, nem átfedő háttérfrissítésben jönnek.
+        # Tálcán 15 mp, csak sysfs.
         self.ui_timer = QTimer(self)
         self.ui_timer.timeout.connect(self.on_ui_tick)
 
@@ -599,22 +809,127 @@ class HPControlCenter(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         self.tray_timer.stop()
-        self.refresh_controls()
         self.refresh_live_data()
-        self.ui_timer.start(2000)
+        self.refresh_controls_async()
+        if not self.ui_timer.isActive():
+            self.ui_timer.start(2000)
 
     def hideEvent(self, event):
         super().hideEvent(event)
         self.ui_timer.stop()
+        self._refresh_gate.cancel_pending()
         self.refresh_tray_only()
-        self.tray_timer.start(15000)
+        if not self.tray_timer.isActive():
+            self.tray_timer.start(15000)
 
     def switch_page(self, idx):
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate(self.nav_buttons):
             b.setChecked(i == idx)
-        if idx == 0 and self.isVisible():
-            self.refresh_controls()
+        if self.isVisible():
+            self.refresh_live_data()
+            if idx in (0, 1, 2):
+                self.refresh_controls_async()
+            elif idx == 3 and self.biometrics_widget is not None:
+                self.biometrics_widget.refresh_external_state()
+
+    # ---------- háttérmunkák / állapot ----------
+    def _set_operation_status(self, message, error=False):
+        if hasattr(self, "operation_status"):
+            self.operation_status.setText(message)
+            self.operation_status.setStyleSheet(
+                "color: #ff9c9c;" if error else "color: #9fd3a8;"
+            )
+
+    def _start_worker(self, func, callback, error_callback=None):
+        worker = CallableWorker(func, parent=self)
+        self._workers.add(worker)
+
+        def done(result):
+            self._workers.discard(worker)
+            try:
+                callback(result)
+            except Exception as exc:
+                self._set_operation_status(
+                    f"A háttérművelet eredményének feldolgozása sikertelen: {exc}",
+                    error=True,
+                )
+
+        def failed(message):
+            self._workers.discard(worker)
+            try:
+                if error_callback:
+                    error_callback(message)
+                else:
+                    self._set_operation_status(message, error=True)
+            except Exception as exc:
+                self._set_operation_status(
+                    f"A hiba megjelenítése sikertelen: {exc}", error=True
+                )
+
+        def thread_finished():
+            if worker in self._workers:
+                failed("A háttérművelet váratlanul leállt; próbáld újra.")
+
+        worker.done.connect(done)
+        worker.failed.connect(failed)
+        worker.finished.connect(thread_finished)
+        worker.start()
+        return worker
+
+    def _run_action(self, func, busy_message, callback, error_title="Hiba"):
+        """Egyetlen felhasználói művelet háttérszálon, busy visszajelzéssel."""
+        if self._action_running:
+            self._set_operation_status("Egy másik művelet már fut.", error=True)
+            return False
+        self._action_running = True
+        self._set_operation_status(busy_message)
+
+        def done(result):
+            self._action_running = False
+            try:
+                callback(result)
+            finally:
+                # Fényerő-csúszka legújabb értéke ne vesszen el.
+                if self._brightness_debouncer.pending:
+                    self._brightness_timer.start(0)
+
+        def failed(message):
+            self._action_running = False
+            self._set_operation_status(message, error=True)
+            QMessageBox.warning(self, error_title, message)
+            self.refresh_controls_async()
+
+        self._start_worker(func, done, failed)
+        return True
+
+    def _command_action(self, cmd, busy_message, success_message=None,
+                        timeout=10, refresh=True):
+        def work():
+            return run_cmd(cmd, timeout=timeout)
+
+        def done(result):
+            rc, out, err = result
+            if rc == 0:
+                self._set_operation_status(success_message or "Kész")
+            else:
+                message = err or out or f"A művelet sikertelen (kód: {rc})."
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            if refresh:
+                self.refresh_controls_async()
+
+        return self._run_action(work, busy_message, done)
+
+    def _spawn_detached(self, cmd, error_message):
+        try:
+            subprocess.Popen(cmd)
+            return True
+        except OSError as exc:
+            message = f"{error_message}: {exc}"
+            self._set_operation_status(message, error=True)
+            QMessageBox.warning(self, "Hiba", message)
+            return False
 
     # --- TÁLCAIKON ---
     def init_tray(self, icon):
@@ -638,7 +953,7 @@ class HPControlCenter(QMainWindow):
 
         menu.addSeparator()
         act_slp = QAction("Alvás", self)
-        act_slp.triggered.connect(lambda: subprocess.Popen(["systemctl", "suspend"]))
+        act_slp.triggered.connect(lambda: self._spawn_detached(["systemctl", "suspend"], "Az alvás nem indult el"))
         menu.addAction(act_slp)
 
         act_hib = QAction("Hibernálás", self)
@@ -663,18 +978,52 @@ class HPControlCenter(QMainWindow):
             self.showNormal()
             self.activateWindow()
 
+    def _busy_for_quit(self):
+        return bool(
+            self._action_running
+            or self._update_check_running
+            or (self.biometrics_widget and self.biometrics_widget.is_busy())
+            or self._workers
+        )
+
     def closeEvent(self, event):
         if not self.force_quit and self.tray.isVisible():
             self.hide()
             event.ignore()
+        elif self._busy_for_quit():
+            self._set_operation_status(
+                "Művelet fut; kilépés előtt várd meg a befejezését.",
+                error=True,
+            )
+            event.ignore()
         else:
+            if self.biometrics_widget:
+                self.biometrics_widget.shutdown()
             event.accept()
+            if not self.tray.isVisible():
+                QTimer.singleShot(0, QApplication.quit)
 
     def quit_app(self):
+        if self._busy_for_quit():
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+            self._set_operation_status(
+                "Művelet fut; kilépés előtt várd meg a befejezését.",
+                error=True,
+            )
+            return
         self.force_quit = True
         self.ui_timer.stop()
         self.tray_timer.stop()
+        self._brightness_timer.stop()
+        if self.biometrics_widget:
+            self.biometrics_widget.shutdown()
         self.tray.hide()
+        server = getattr(self, "_local_server", None)
+        if server is not None:
+            server.close()
+            QLocalServer.removeServer(SOCKET_NAME)
         QApplication.quit()
 
     # --- 1. OLDAL: ÁTTEKINTÉS ---
@@ -769,7 +1118,7 @@ class HPControlCenter(QMainWindow):
         self.cmb_audio.activated.connect(self.on_audio_selected)
         btn_aud_ref = QPushButton("Frissítés")
         btn_aud_ref.setFixedWidth(95)
-        btn_aud_ref.clicked.connect(self.refresh_audio_sinks)
+        btn_aud_ref.clicked.connect(self.refresh_controls_async)
         aud_row.addWidget(self.cmb_audio, 1)
         aud_row.addWidget(btn_aud_ref)
         aud_lay.addLayout(aud_row)
@@ -807,6 +1156,7 @@ class HPControlCenter(QMainWindow):
                 options = bios_battery.possible_values()
             except OSError:
                 cur, options = None, []
+            self._bios_current[bios_battery.ATTR_NAME] = cur
             self.bios_bat_label = QLabel(
                 f"Töltéskorlát (BIOS): <b>{bios_battery.label_hu(cur) if cur else '?'}</b>"
             )
@@ -823,12 +1173,18 @@ class HPControlCenter(QMainWindow):
             bat_lay.addLayout(lim_row)
         elif self.limit_path and os.path.exists(self.limit_path):
             lim_row = QHBoxLayout()
-            b80 = QPushButton("Töltéskorlát: 80% (Kímélő)")
-            b100 = QPushButton("Töltéskorlát: 100% (Teljes)")
-            b80.clicked.connect(lambda: self.set_charge_limit(80))
-            b100.clicked.connect(lambda: self.set_charge_limit(100))
-            lim_row.addWidget(b80)
-            lim_row.addWidget(b100)
+            current_limit = read_file(self.limit_path)
+            self.charge_limit_buttons = {}
+            for val, text in ((80, "Töltéskorlát: 80% (Kímélő)"),
+                              (100, "Töltéskorlát: 100% (Teljes)")):
+                btn = QPushButton(text)
+                btn.setCheckable(True)
+                btn.setChecked(current_limit == str(val))
+                btn.clicked.connect(
+                    lambda checked=False, v=val: self.set_charge_limit(v)
+                )
+                lim_row.addWidget(btn)
+                self.charge_limit_buttons[val] = btn
             bat_lay.addLayout(lim_row)
         else:
             note = QLabel(
@@ -864,7 +1220,7 @@ class HPControlCenter(QMainWindow):
 
         b_sleep = QPushButton("  Alvás (Készenlét)")
         b_sleep.setIcon(QIcon.fromTheme("system-suspend"))
-        b_sleep.clicked.connect(lambda: subprocess.Popen(["systemctl", "suspend"]))
+        b_sleep.clicked.connect(lambda: self._spawn_detached(["systemctl", "suspend"], "Az alvás nem indult el"))
 
         b_hib = QPushButton("  Hibernálás")
         b_hib.setIcon(QIcon.fromTheme("system-suspend-hibernate"))
@@ -903,10 +1259,10 @@ class HPControlCenter(QMainWindow):
         os_name = os_pretty_name()
 
         lbl_static = QLabel(
-            f"<b>Eszköz:</b> {product}<br>"
-            f"<b>BIOS verzió:</b> {bios_ver} ({bios_date})<br>"
-            f"<b>Rendszer:</b> {os_name}<br>"
-            f"<b>Kernel:</b> {kernel}"
+            f"<b>Eszköz:</b> {html.escape(product)}<br>"
+            f"<b>BIOS verzió:</b> {html.escape(bios_ver)} ({html.escape(bios_date)})<br>"
+            f"<b>Rendszer:</b> {html.escape(os_name)}<br>"
+            f"<b>Kernel:</b> {html.escape(kernel)}"
         )
         lbl_static.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         hw_lay.addWidget(lbl_static)
@@ -915,25 +1271,41 @@ class HPControlCenter(QMainWindow):
         if bios_battery is not None:
             bios_card, bios_lay = make_card("BIOS beállítások (billentyűzet és töltés)")
             self.bios_attr_buttons = {}
-            for attr, label in [
-                ("Backlit keyboard timeout", "Billentyűzet-világítás kikapcsolása:"),
-                ("Automatic Keyboard Backlit", "Automatikus billentyűzet-világítás:"),
-                ("Fast Charge", "Gyorstöltés (Fast Charge):"),
+            option_labels = {
+                "enable": "Bekapcsolva",
+                "enabled": "Bekapcsolva",
+                "disable": "Kikapcsolva",
+                "disabled": "Kikapcsolva",
+                "never": "Soha",
+            }
+            for candidates, label in [
+                (("Backlit keyboard timeout", "Backlit Keyboard Timeout",
+                  "Keyboard Backlight Timeout"),
+                 "Billentyűzet-világítás kikapcsolása:"),
+                (("Automatic Keyboard Backlit", "Automatic Keyboard Backlight",
+                  "Keyboard Backlight"),
+                 "Automatikus billentyűzet-világítás:"),
+                (("Fast Charge",), "Gyorstöltés (Fast Charge):"),
             ]:
-                if not bios_battery.available(attr):
+                attr = bios_battery.find_attribute(*candidates)
+                if not attr:
                     continue
                 try:
                     cur = bios_battery.current_value(attr)
                     options = bios_battery.possible_values(attr)
                 except OSError:
                     continue
+                self._bios_current[attr] = cur
                 row = QHBoxLayout()
                 lbl = QLabel(label)
                 lbl.setFixedWidth(250)
                 row.addWidget(lbl)
                 self.bios_attr_buttons[attr] = {}
                 for opt in options:
-                    b = QPushButton(opt.rstrip("."))
+                    text = option_labels.get(
+                        opt.rstrip(".").strip().lower(), opt.rstrip(".")
+                    )
+                    b = QPushButton(text)
                     b.setCheckable(True)
                     b.setChecked(opt == cur)
                     b.clicked.connect(
@@ -1015,21 +1387,27 @@ class HPControlCenter(QMainWindow):
 
     def open_mint_update_manager(self):
         if shutil.which("mintupdate"):
-            subprocess.Popen(["mintupdate"])
+            self._spawn_detached(
+                ["mintupdate"], "A Mint Frissítéskezelő nem indult el"
+            )
         else:
             QMessageBox.information(
-                self, "Frissítéskezelő",
-                "A Mint Frissítéskezelő (mintupdate) nem található ezen a rendszeren.")
+                self,
+                "Frissítéskezelő",
+                "A Mint Frissítéskezelő (mintupdate) nem található ezen a rendszeren.",
+            )
 
-    # --- ÉLŐ FRISSÍTÉS (CSAK NYITOTT ABLAKNÁL) ---
+    # --- ÉLŐ FRISSÍTÉS ---
     def on_ui_tick(self):
         self.tick_count += 1
+        # 2 másodpercenként csak olcsó sysfs/proc olvasás a GUI-szálon.
         self.refresh_live_data()
-        if self.tick_count % 3 == 0:
-            self.refresh_controls()
+        # A subprocess-alapú állapotok 10 másodpercenként, háttérszálon,
+        # nem átfedő módon frissülnek.
+        if self.tick_count % 5 == 0:
+            self.refresh_controls_async()
 
     def refresh_tray_only(self):
-        # Energiatakarékos tálca-mód: nulla subprocess, csak sysfs olvasás
         cpu_temp = get_cpu_temp_val()
         cpu_plain = f"{cpu_temp:.1f} °C" if cpu_temp is not None else "N/A"
         cap_str = "N/A"
@@ -1039,50 +1417,133 @@ class HPControlCenter(QMainWindow):
                 cap_str = f"{cap}%"
         self.tray.setToolTip(f"{APP_NAME}\nAkku: {cap_str}\nCPU: {cpu_plain}")
 
+    def refresh_controls_async(self):
+        if not self._refresh_gate.try_start():
+            return False
+
+        def _gate_finished():
+            if self._refresh_gate.finish():
+                if self.isVisible():
+                    # A futás közben érkezett kérések egyetlen újabb
+                    # frissítéssé olvadtak össze.
+                    self.refresh_controls_async()
+                else:
+                    # finish() függő kérésnél "fut" állapotban hagyja a
+                    # kaput az azonnali újraindításhoz; rejtett ablaknál
+                    # ez beragadna, ezért itt visszaállítjuk.
+                    self._refresh_gate.reset()
+
+        def done(snapshot):
+            try:
+                self._apply_slow_snapshot(snapshot or {})
+            finally:
+                _gate_finished()
+
+        def failed(message):
+            try:
+                self._set_operation_status(
+                    f"Állapotfrissítési hiba: {message}", error=True
+                )
+            finally:
+                _gate_finished()
+
+        self._start_worker(collect_slow_snapshot, done, failed)
+        return True
+
+    # Régi név kompatibilitásból; már nem blokkol.
     def refresh_controls(self):
-        rc, out, _ = run_cmd(["nmcli", "radio", "wifi"])
-        self.btn_wifi.blockSignals(True)
-        self.btn_wifi.setChecked(rc == 0 and out.lower() == "enabled")
-        self.btn_wifi.blockSignals(False)
+        return self.refresh_controls_async()
 
-        rc, out, _ = run_cmd(["bluetoothctl", "show"])
-        self.btn_bt.blockSignals(True)
-        self.btn_bt.setChecked(rc == 0 and "Powered: yes" in out)
-        self.btn_bt.blockSignals(False)
+    def _set_checked_silently(self, button, checked):
+        button.blockSignals(True)
+        button.setChecked(bool(checked))
+        button.blockSignals(False)
 
-        rc, out, _ = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-        self.btn_mic.blockSignals(True)
-        self.btn_mic.setChecked(rc == 0 and "MUTED" in out)
-        self.btn_mic.blockSignals(False)
+    def _apply_slow_snapshot(self, snapshot):
+        self._slow_snapshot = snapshot
+        # Ismeretlen (None) állapot nem egyenlő a kikapcsolttal: ilyenkor
+        # az előző ismert állapot marad, nem mutatunk hamis "ki"-t.
+        for button, key in (
+            (self.btn_wifi, "wifi_on"),
+            (self.btn_bt, "bt_on"),
+            (self.btn_mic, "mic_muted"),
+            (self.btn_br_auto, "als_active"),
+        ):
+            if snapshot.get(key) is not None:
+                self._set_checked_silently(button, snapshot[key])
+        if snapshot.get("als_active") is not None:
+            # Automata módban a kézi csúszkát az ALS úgyis felülírná.
+            self.sld_bright.setEnabled(not snapshot["als_active"])
 
-        pct, mx = get_screen_brightness()
+        brightness = snapshot.get("brightness") or (None, None)
+        pct, mx = brightness
         if pct is not None:
             self.screen_max_brightness = mx
-            self.lbl_bright.setText(f"Fényerő: {pct}%")
-            self.sld_bright.blockSignals(True)
-            self.sld_bright.setValue(pct)
-            self.sld_bright.blockSignals(False)
+            # Ne írjuk felül a felhasználó éppen húzott csúszkáját.
+            if not self.sld_bright.isSliderDown():
+                self.lbl_bright.setText(f"Fényerő: {pct}%")
+                self.sld_bright.blockSignals(True)
+                self.sld_bright.setValue(max(5, min(100, pct)))
+                self.sld_bright.blockSignals(False)
 
-        rc_ba, out_ba, _ = run_cmd(["systemctl", "--user", "is-active", ALS_SERVICE])
-        self.btn_br_auto.blockSignals(True)
-        self.btn_br_auto.setChecked(rc_ba == 0 and out_ba == "active")
-        self.btn_br_auto.blockSignals(False)
-
-        cur, kmx = get_kbd_backlight()
+        kbd = snapshot.get("kbd") or (None, None)
+        cur, kmx = kbd
         if cur is not None and kmx:
             self.kbd_max = kmx
             active_idx = 0 if cur == 0 else (2 if cur >= kmx else 1)
-            for i, b in enumerate(self.kbd_buttons):
-                b.setEnabled(True)
-                b.setChecked(i == active_idx)
+            self._current_kbd_idx = active_idx
+            for i, button in enumerate(self.kbd_buttons):
+                button.setEnabled(not self._action_running)
+                button.setChecked(i == active_idx)
         else:
-            for b in self.kbd_buttons:
-                b.setEnabled(False)
+            for button in self.kbd_buttons:
+                button.setEnabled(False)
 
-        self.refresh_audio_sinks()
+        audio = snapshot.get("audio") or ([], "")
+        self._apply_audio_sinks(audio[0], audio[1])
 
-    def refresh_audio_sinks(self):
-        sinks, default_sink = get_audio_sinks()
+        prof = snapshot.get("power_profile")
+        prof_hu = {
+            "power-saver": "Energiatakarékos",
+            "balanced": "Kiegyensúlyozott",
+            "performance": "Teljesítmény",
+        }
+        if prof:
+            self._current_profile = prof
+            self.prof_label.setText(
+                f"Aktív profil: <b>{html.escape(prof_hu.get(prof, prof))}</b>"
+            )
+            for key, button in self.prof_buttons.items():
+                button.setChecked(key == prof)
+                button.setEnabled(True)
+        else:
+            self._current_profile = None
+            self.prof_label.setText(
+                "Aktív profil: nem olvasható "
+                "(power-profiles-daemon / tuned-ppd nem érhető el)"
+            )
+            for button in self.prof_buttons.values():
+                button.setChecked(False)
+                button.setEnabled(False)
+
+        self._render_hardware_label()
+
+    def _apply_audio_sinks(self, sinks, default_sink):
+        sinks = list(sinks or [])
+        existing = [
+            (self.cmb_audio.itemData(i), self.cmb_audio.itemText(i))
+            for i in range(self.cmb_audio.count())
+        ]
+        if existing == sinks:
+            # Változatlan lista: ne zárjuk be a felhasználó lenyíló
+            # listáját és ne állítsuk vissza a kijelölését 10 mp-enként.
+            for i, (name, _desc) in enumerate(sinks):
+                if name == default_sink:
+                    self.cmb_audio.blockSignals(True)
+                    self.cmb_audio.setCurrentIndex(i)
+                    self.cmb_audio.blockSignals(False)
+                    break
+            return
         self.cmb_audio.blockSignals(True)
         self.cmb_audio.clear()
         sel_idx = 0
@@ -1094,213 +1555,483 @@ class HPControlCenter(QMainWindow):
             self.cmb_audio.setCurrentIndex(sel_idx)
         self.cmb_audio.blockSignals(False)
 
+    def _render_hardware_label(self):
+        if not hasattr(self, "live_hw_label"):
+            return
+        fan = get_fan_rpm()
+        fan_line = f"<b>Ventilátor:</b> {fan}<br>" if fan else ""
+        self.live_hw_label.setText(
+            f"<b>CPU hőmérséklet:</b> {self._last_cpu_str}<br>"
+            f"{fan_line}"
+            f"<b>NVMe SSD hőmérséklet:</b> {get_nvme_temp()}<br>"
+            f"<b>Memória:</b> {get_ram_usage()}<br>"
+            f"<b>SSD (/):</b> {get_disk_usage()}<br>"
+            f"<b>Wi-Fi hálózat:</b> {html.escape(str(self._slow_snapshot.get('wifi_info') or 'Betöltés...'))}<br>"
+            f"<b>Helyi IP:</b> {html.escape(str(self._slow_snapshot.get('local_ip') or 'Betöltés...'))}<br>"
+            f"<b>Üzemidő:</b> {get_uptime()}"
+        )
+
     def refresh_live_data(self):
+        """Csak sysfs/proc; külső parancsot soha nem futtat."""
         cpu_temp = get_cpu_temp_val()
         if cpu_temp is not None:
-            t_color = "#30d158" if cpu_temp < 65 else ("#ff9f0a" if cpu_temp < 82 else "#ff453a")
+            t_color = (
+                "#30d158" if cpu_temp < 65
+                else "#ff9f0a" if cpu_temp < 82
+                else "#ff453a"
+            )
             self.cpu_graph.set_color(t_color)
             self.cpu_graph.add_value(cpu_temp)
-            cpu_str = f"<span style='color:{t_color}; font-weight:700;'>{cpu_temp:.1f} °C</span>"
+            self._last_cpu_str = (
+                f"<span style='color:{t_color}; font-weight:700;'>"
+                f"{cpu_temp:.1f} °C</span>"
+            )
             cpu_plain = f"{cpu_temp:.1f} °C"
         else:
-            cpu_str = "N/A"
+            self._last_cpu_str = "N/A"
             cpu_plain = "N/A"
 
         cap_str = "N/A"
         watts_str = "N/A"
         watts_val = None
-
         if self.bat_path:
-            cap = int(read_file(os.path.join(self.bat_path, "capacity"), "0"))
+            cap_raw = read_file(
+                os.path.join(self.bat_path, "capacity"), "0"
+            )
+            cap = int(cap_raw) if cap_raw and cap_raw.isdigit() else 0
             cap_str = f"{cap}%"
-            raw_status = read_file(os.path.join(self.bat_path, "status"), "Ismeretlen")
-            status_map = {
+            raw_status = read_file(
+                os.path.join(self.bat_path, "status"), "Ismeretlen"
+            )
+            status = {
                 "Discharging": "Merül",
                 "Charging": "Töltődik",
                 "Full": "Feltöltve",
                 "Not charging": "Hálózaton (nem tölt)",
-            }
-            status = status_map.get(raw_status, raw_status)
-            cycles = read_file(os.path.join(self.bat_path, "cycle_count"), "N/A")
-
+            }.get(raw_status, raw_status)
+            cycles = read_file(
+                os.path.join(self.bat_path, "cycle_count"), "N/A"
+            )
             p_now = read_file(os.path.join(self.bat_path, "power_now"))
             e_now = read_file(os.path.join(self.bat_path, "energy_now"))
-            if p_now and p_now.isdigit():
-                watts_val = int(p_now) / 1_000_000
-                watts_str = f"{watts_val:.1f} W"
+            if p_now and p_now.lstrip("-").isdigit():
+                watts_val = abs(int(p_now)) / 1_000_000
             else:
-                c_now = read_file(os.path.join(self.bat_path, "current_now"))
-                v_now = read_file(os.path.join(self.bat_path, "voltage_now"))
-                if c_now and v_now and c_now.isdigit() and v_now.isdigit():
-                    watts_val = (int(c_now) * int(v_now)) / 1e12
-                    watts_str = f"{watts_val:.1f} W"
-
+                c_now = read_file(
+                    os.path.join(self.bat_path, "current_now")
+                )
+                v_now = read_file(
+                    os.path.join(self.bat_path, "voltage_now")
+                )
+                if (
+                    c_now and v_now
+                    and c_now.lstrip("-").isdigit()
+                    and v_now.lstrip("-").isdigit()
+                ):
+                    watts_val = abs(int(c_now) * int(v_now)) / 1e12
             if watts_val is not None:
+                watts_str = f"{watts_val:.1f} W"
                 self.pwr_graph.add_value(watts_val)
 
             rem_str = ""
-            if raw_status == "Discharging" and watts_val and watts_val > 0.5 and e_now and e_now.isdigit():
+            if (
+                raw_status == "Discharging"
+                and watts_val and watts_val > 0.5
+                and e_now and e_now.isdigit()
+            ):
                 hours = (int(e_now) / 1_000_000) / watts_val
-                h = int(hours)
-                m = int((hours - h) * 60)
-                rem_str = f"  |  Hátralévő: ~{h}ó {m}p"
+                rem_str = (
+                    f"  |  Hátralévő: ~{int(hours)}ó "
+                    f"{int((hours - int(hours)) * 60)}p"
+                )
 
-            full = read_file(os.path.join(self.bat_path, "energy_full")) or read_file(os.path.join(self.bat_path, "charge_full"))
-            design = read_file(os.path.join(self.bat_path, "energy_full_design")) or read_file(os.path.join(self.bat_path, "charge_full_design"))
-            health = f"{(int(full) / int(design)) * 100:.1f}%" if (full and design and int(design) > 0) else "N/A"
-
-            bar_color = "#30d158" if cap >= 50 else ("#ff9f0a" if cap >= 20 else "#ff453a")
-            self.bat_bar.setStyleSheet(f"QProgressBar::chunk {{ border-radius: 7px; background-color: {bar_color}; }}")
+            full = read_file(
+                os.path.join(self.bat_path, "energy_full")
+            ) or read_file(os.path.join(self.bat_path, "charge_full"))
+            design = read_file(
+                os.path.join(self.bat_path, "energy_full_design")
+            ) or read_file(
+                os.path.join(self.bat_path, "charge_full_design")
+            )
+            health = (
+                f"{(int(full) / int(design)) * 100:.1f}%"
+                if full and design and full.isdigit()
+                and design.isdigit() and int(design) > 0
+                else "N/A"
+            )
+            bar_color = (
+                "#30d158" if cap >= 50
+                else "#ff9f0a" if cap >= 20
+                else "#ff453a"
+            )
+            self.bat_bar.setStyleSheet(
+                "QProgressBar::chunk { border-radius: 7px; "
+                f"background-color: {bar_color}; }}"
+            )
             self.bat_bar.setValue(cap)
             self.bat_details.setText(
-                f"Állapot: <b>{status}</b>  |  Fogyasztás: <b>{watts_str}</b>{rem_str}<br>"
-                f"Akku állapot (Health): <b>{health}</b>  |  Töltési ciklusok: <b>{cycles}</b>"
+                f"Állapot: <b>{status}</b>  |  Fogyasztás: "
+                f"<b>{watts_str}</b>{rem_str}<br>"
+                f"Akku állapot (Health): <b>{health}</b>  |  "
+                f"Töltési ciklusok: <b>{cycles}</b>"
             )
 
-        prof = get_power_profile()
-        prof_hu = {
-            "power-saver": "Energiatakarékos",
-            "balanced": "Kiegyensúlyozott",
-            "performance": "Teljesítmény",
-        }
-        if prof:
-            self.prof_label.setText(f"Aktív profil: <b>{prof_hu.get(prof, prof)}</b>")
-            for k, btn in self.prof_buttons.items():
-                btn.setChecked(k == prof)
-        else:
-            self.prof_label.setText("Aktív profil: nem olvasható")
-
-        self.live_hw_label.setText(
-            f"<b>CPU hőmérséklet:</b> {cpu_str}<br>"
-            f"<b>NVMe SSD hőmérséklet:</b> {get_nvme_temp()}<br>"
-            f"<b>Memória:</b> {get_ram_usage()}<br>"
-            f"<b>SSD (/):</b> {get_disk_usage()}<br>"
-            f"<b>Wi-Fi hálózat:</b> {get_wifi_info()}<br>"
-            f"<b>Helyi IP:</b> {get_local_ip()}<br>"
-            f"<b>Üzemidő:</b> {get_uptime()}"
+        self._render_hardware_label()
+        self.side_status.setText(f"Akku: {cap_str}  •  CPU: {cpu_plain}")
+        self.tray.setToolTip(
+            f"{APP_NAME}\nAkku: {cap_str} ({watts_str})\nCPU: {cpu_plain}"
         )
 
-        self.side_status.setText(f"Akku: {cap_str}  •  CPU: {cpu_plain}")
-        self.tray.setToolTip(f"{APP_NAME}\nAkku: {cap_str} ({watts_str})\nCPU: {cpu_plain}")
+    # --- MŰVELETEK (mind háttérszálon) ---
+    def _toggle_action(self, button, checked, cmd, busy, success, timeout):
+        # Ha a művelet nem indul el (másik fut), a gomb állapota álljon
+        # vissza, különben a felület nem a valóságot mutatja.
+        if not self._command_action(cmd, busy, success, timeout=timeout):
+            self._set_checked_silently(button, not checked)
 
-    # --- MŰVELETEK ---
     def toggle_wifi(self, checked):
-        run_cmd(["nmcli", "radio", "wifi", "on" if checked else "off"])
+        self._toggle_action(
+            self.btn_wifi, checked,
+            ["nmcli", "radio", "wifi", "on" if checked else "off"],
+            "Wi-Fi kapcsolása...",
+            "Wi-Fi bekapcsolva" if checked else "Wi-Fi kikapcsolva",
+            timeout=10,
+        )
 
     def toggle_bt(self, checked):
-        run_cmd(["bluetoothctl", "power", "on" if checked else "off"])
+        self._toggle_action(
+            self.btn_bt, checked,
+            ["bluetoothctl", "power", "on" if checked else "off"],
+            "Bluetooth kapcsolása...",
+            "Bluetooth bekapcsolva" if checked else "Bluetooth kikapcsolva",
+            timeout=10,
+        )
 
     def toggle_mic(self, checked):
-        run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if checked else "0"])
+        self._toggle_action(
+            self.btn_mic, checked,
+            [
+                "wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@",
+                "1" if checked else "0",
+            ],
+            "Mikrofon kapcsolása...",
+            "Mikrofon némítva" if checked else "Mikrofon némítása feloldva",
+            timeout=5,
+        )
 
     def toggle_brightness_auto(self, checked):
-        if checked:
-            run_cmd(["systemctl", "--user", "enable", "--now", ALS_SERVICE])
-        else:
-            run_cmd(["systemctl", "--user", "disable", "--now", ALS_SERVICE])
-        QTimer.singleShot(400, self.refresh_controls)
+        action = "enable" if checked else "disable"
+        self._toggle_action(
+            self.btn_br_auto, checked,
+            ["systemctl", "--user", action, "--now", ALS_SERVICE],
+            "Automatikus fényerő kapcsolása...",
+            "Automatikus fényerő bekapcsolva"
+            if checked else "Automatikus fényerő kikapcsolva",
+            timeout=15,
+        )
 
     def on_brightness_changed(self, val):
         self.lbl_bright.setText(f"Fényerő: {val}%")
-        set_screen_brightness(val, self.screen_max_brightness)
+        delay = self._brightness_debouncer.submit(val)
+        self._brightness_timer.start(int(delay * 1000))
+
+    def _apply_pending_brightness(self):
+        val = self._brightness_debouncer.pop_due()
+        if val is None:
+            # Az időzítő az esedékesség előtt is elsülhet (pl. művelet
+            # befejezése indította újra): ilyenkor újraütemezünk, különben
+            # a legújabb csúszkaérték csendben elveszne.
+            if self._brightness_debouncer.pending:
+                self._brightness_timer.start(50)
+            return
+        if self._action_running:
+            # Csak a legújabb érték marad meg; a futó művelet után újra
+            # megpróbáljuk, nem torlódnak brightnessctl hívások.
+            self._brightness_debouncer.submit(val)
+            self._brightness_timer.start(250)
+            return
+
+        def work():
+            return set_screen_brightness(val, self.screen_max_brightness)
+
+        def done(result):
+            rc, err = result
+            if rc == 0:
+                self._set_operation_status(f"Fényerő: {val}%")
+            else:
+                message = err or "A fényerő beállítása sikertelen."
+                self._set_operation_status(message, error=True)
+                self.refresh_controls_async()
+
+        if not self._run_action(work, f"Fényerő állítása: {val}%...", done):
+            self._brightness_debouncer.submit(val)
+            self._brightness_timer.start(250)
 
     def on_kbd_clicked(self, idx):
         if not self.kbd_max:
             return
-        lvl = 0 if idx == 0 else (self.kbd_max if idx == 2 else max(1, self.kbd_max // 2))
-        set_kbd_backlight(lvl)
-        for i, b in enumerate(self.kbd_buttons):
-            b.setChecked(i == idx)
+        lvl = (
+            0 if idx == 0
+            else self.kbd_max if idx == 2
+            else max(1, self.kbd_max // 2)
+        )
+
+        def work():
+            return set_kbd_backlight(lvl)
+
+        def done(result):
+            rc, out, err = result
+            if rc == 0:
+                self._current_kbd_idx = idx
+                for i, button in enumerate(self.kbd_buttons):
+                    button.setChecked(i == idx)
+                self._set_operation_status("Billentyűzet-világítás beállítva")
+            else:
+                message = err or out or "A billentyűzet-világítás beállítása sikertelen."
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            self.refresh_controls_async()
+
+        if not self._run_action(work, "Billentyűzet-világítás állítása...", done):
+            for i, button in enumerate(self.kbd_buttons):
+                button.setChecked(i == self._current_kbd_idx)
 
     def on_audio_selected(self, idx):
         sink_name = self.cmb_audio.itemData(idx)
-        if sink_name:
-            run_cmd(["pactl", "set-default-sink", sink_name])
+        if not sink_name:
+            return
+
+        def work():
+            rc, out, err = run_cmd(
+                ["pactl", "set-default-sink", sink_name], timeout=5
+            )
+            if rc != 0:
+                return rc, out, err
+            # A már szóló folyamok átmozgatása is kell, különben csak
+            # az újonnan induló hang szólna az új kimeneten.
+            rc_list, inputs, _ = run_cmd(
+                ["pactl", "list", "short", "sink-inputs"], timeout=5
+            )
+            if rc_list == 0:
+                for line in inputs.splitlines():
+                    parts = line.split()
+                    if parts and parts[0].isdigit():
+                        run_cmd(
+                            ["pactl", "move-sink-input", parts[0], sink_name],
+                            timeout=5,
+                        )
+            return rc, out, err
+
+        def done(result):
+            rc, out, err = result
+            if rc == 0:
+                self._set_operation_status("Hangkimenet beállítva")
+            else:
+                message = err or out or "A hangkimenet váltása sikertelen."
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            self.refresh_controls_async()
+
+        if not self._run_action(work, "Hangkimenet váltása...", done):
+            self.refresh_controls_async()
 
     def set_power_profile(self, profile):
-        ok, err = set_power_profile_dbus(profile)
-        if ok:
-            self.refresh_live_data()
-        else:
-            QMessageBox.warning(self, "Hiba", f"Nem sikerült a profilváltás:\n{err}")
+        def work():
+            ok, err = set_power_profile_dbus(profile)
+            actual = get_power_profile() if ok else None
+            return ok, err, actual
+
+        def done(result):
+            ok, err, actual = result
+            if ok and actual == profile:
+                self._set_operation_status(
+                    f"Teljesítményprofil beállítva: {profile}"
+                )
+            elif ok:
+                message = (
+                    "A profilváltás nem igazolódott vissza "
+                    f"(várt: {profile}, aktuális: {actual or 'ismeretlen'})."
+                )
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            else:
+                message = f"Nem sikerült a profilváltás:\n{err}"
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            self.refresh_controls_async()
+
+        if not self._run_action(work, "Teljesítményprofil váltása...", done):
+            for key, button in self.prof_buttons.items():
+                button.setChecked(key == self._current_profile)
 
     def set_charge_limit(self, val):
-        rc, _, err = run_cmd(["pkexec", "sh", "-c", f"echo {val} > {self.limit_path}"], timeout=30)
-        if rc == 0:
-            QMessageBox.information(self, "Kész", f"Töltéskorlát beállítva: {val}%")
-        else:
-            QMessageBox.warning(self, "Hiba", f"Nem sikerült beállítani:\n{err}")
+        def work():
+            rc, out, err = run_cmd(
+                ["pkexec", "sh", "-c",
+                 f"echo {int(val)} > {shlex.quote(self.limit_path)}"],
+                timeout=120,
+            )
+            actual = read_file(self.limit_path) if rc == 0 else None
+            return rc, out, err, actual
+
+        def done(result):
+            rc, out, err, actual = result
+            for limit_val, btn in getattr(
+                self, "charge_limit_buttons", {}
+            ).items():
+                btn.setChecked(actual == str(limit_val))
+            if rc == 0 and actual == str(val):
+                message = f"Töltéskorlát beállítva és visszaellenőrizve: {val}%"
+                self._set_operation_status(message)
+                QMessageBox.information(self, "Kész", message)
+            elif rc == 0:
+                message = (
+                    "A töltéskorlát írása nem igazolódott vissza "
+                    f"(várt: {val}%, aktuális: {actual or 'ismeretlen'})."
+                )
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            else:
+                message = f"Nem sikerült beállítani:\n{err or out}"
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+
+        if not self._run_action(work, "Töltéskorlát beállítása...", done):
+            current_limit = read_file(self.limit_path) if self.limit_path else None
+            for limit_val, btn in getattr(
+                self, "charge_limit_buttons", {}
+            ).items():
+                btn.setChecked(current_limit == str(limit_val))
+
+    def _set_bios_value_async(self, attr, value, on_verified):
+        script = helper_path("bios_battery_mint.py")
+
+        def work():
+            rc, out, err = run_cmd(
+                ["pkexec", "python3", script, "--attr", attr, "--set", value],
+                timeout=180,
+            )
+            try:
+                current = bios_battery.current_value(attr)
+            except Exception:
+                current = None
+            pending = False
+            try:
+                pending = bios_battery.pending_reboot()
+            except Exception:
+                pass
+            return rc, out, err, current, pending
+
+        def done(result):
+            rc, out, err, current, pending = result
+            if current:
+                self._bios_current[attr] = current
+            on_verified(current)
+            if rc == 0 and current == value:
+                message = f"Beállítva és visszaellenőrizve: {current}"
+                if pending:
+                    message += "\nA változás újraindítás után lép életbe."
+                self._set_operation_status(message)
+                QMessageBox.information(self, "Kész", message)
+            elif rc == 0:
+                message = (
+                    "A BIOS-beállítás írása nem igazolódott vissza "
+                    f"(várt: {value}, aktuális: {current or 'ismeretlen'})."
+                )
+                if pending:
+                    message += "\nA változás újraindítás után léphet életbe."
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+            else:
+                message = f"Nem sikerült beállítani:\n{err or out}"
+                self._set_operation_status(message, error=True)
+                QMessageBox.warning(self, "Hiba", message)
+
+        started = self._run_action(
+            work, f"BIOS-beállítás mentése: {attr}...", done
+        )
+        if not started:
+            on_verified(self._bios_current.get(attr))
+        return started
 
     def set_bios_battery(self, value):
-        script = helper_path("bios_battery_mint.py")
-        rc, out, err = run_cmd(["pkexec", "python3", script, "--set", value], timeout=60)
-        if rc == 0:
-            cur = bios_battery.current_value()
-            self.bios_bat_label.setText(
-                f"Töltéskorlát (BIOS): <b>{bios_battery.label_hu(cur)}</b>"
-            )
-            for opt, b in self.bios_bat_buttons.items():
-                b.setChecked(opt == cur)
-            msg = f"Beállítva: {bios_battery.label_hu(cur)}"
-            if bios_battery.pending_reboot():
-                msg += "\nA változás újraindítás után lép életbe."
-            QMessageBox.information(self, "Kész", msg)
-        else:
-            QMessageBox.warning(self, "Hiba", f"Nem sikerült beállítani:\n{err or out}")
-            cur = bios_battery.current_value()
-            for opt, b in self.bios_bat_buttons.items():
-                b.setChecked(opt == cur)
+        def on_verified(current):
+            if current:
+                self.bios_bat_label.setText(
+                    "Töltéskorlát (BIOS): "
+                    f"<b>{bios_battery.label_hu(current)}</b>"
+                )
+            for opt, button in self.bios_bat_buttons.items():
+                button.setChecked(opt == current)
+
+        self._set_bios_value_async(
+            bios_battery.ATTR_NAME, value, on_verified
+        )
 
     def set_bios_attr(self, attr, value):
-        script = helper_path("bios_battery_mint.py")
-        rc, out, err = run_cmd(
-            ["pkexec", "python3", script, "--attr", attr, "--set", value], timeout=60
-        )
-        cur = bios_battery.current_value(attr)
-        for opt, b in self.bios_attr_buttons.get(attr, {}).items():
-            b.setChecked(opt == cur)
-        if rc == 0:
-            msg = f"{attr}: {cur}"
-            if bios_battery.pending_reboot():
-                msg += "\nA változás újraindítás után lép életbe."
-            QMessageBox.information(self, "Kész", msg)
-        else:
-            QMessageBox.warning(self, "Hiba", f"Nem sikerült beállítani:\n{err or out}")
+        def on_verified(current):
+            for opt, button in self.bios_attr_buttons.get(attr, {}).items():
+                button.setChecked(opt == current)
+
+        self._set_bios_value_async(attr, value, on_verified)
 
     def trigger_hibernate(self):
         reply = QMessageBox.question(
             self, "Hibernálás", "Biztosan hibernálod a gépet most?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            subprocess.Popen(["systemctl", "hibernate"])
+            self._spawn_detached(
+                ["systemctl", "hibernate"], "A hibernálás nem indult el"
+            )
 
     def trigger_reboot(self):
         reply = QMessageBox.question(
             self, "Újraindítás", "Biztosan újraindítod a gépet?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            subprocess.Popen(["systemctl", "reboot"])
+            self._spawn_detached(
+                ["systemctl", "reboot"], "Az újraindítás nem indult el"
+            )
 
     def trigger_bios_reboot(self):
         reply = QMessageBox.question(
-            self, "BIOS / UEFI", "Újraindítod a gépet közvetlenül a HP BIOS menübe?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            self, "BIOS / UEFI",
+            "Újraindítod a gépet közvetlenül a HP BIOS menübe?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            subprocess.Popen(["systemctl", "reboot", "--firmware-setup"])
+            self._spawn_detached(
+                ["systemctl", "reboot", "--firmware-setup"],
+                "A BIOS-ba indítás nem sikerült",
+            )
 
     def check_updates(self):
+        if self._update_check_running:
+            return
+        self._update_check_running = True
         self.btn_check.setEnabled(False)
-        self.update_log.setPlainText("Frissítések keresése folyamatban (BIOS, APT, Flatpak)...")
-        self.worker = UpdateCheckThread()
-        self.worker.result_ready.connect(self.on_updates_checked)
-        self.worker.start()
+        self.update_log.setPlainText(
+            "Frissítések keresése folyamatban (BIOS, APT, Flatpak)..."
+        )
+        self._set_operation_status("Frissítések keresése...")
 
-    def on_updates_checked(self, text):
-        self.update_log.setPlainText(text)
-        self.btn_check.setEnabled(True)
+        def done(text):
+            self._update_check_running = False
+            self.update_log.setPlainText(text)
+            self.btn_check.setEnabled(True)
+            self._set_operation_status("Frissítés-ellenőrzés kész")
+
+        def failed(message):
+            self._update_check_running = False
+            self.update_log.setPlainText(
+                f"Frissítés-ellenőrzési hiba:\n{message}"
+            )
+            self.btn_check.setEnabled(True)
+            self._set_operation_status(message, error=True)
+
+        self._start_worker(collect_updates, done, failed)
 
     def run_in_terminal(self, cmd):
         """Parancs futtatása látható terminálablakban, a végén várakozással."""
@@ -1308,11 +2039,14 @@ class HPControlCenter(QMainWindow):
         for term, args in (
             ("x-terminal-emulator", ["-e", "bash", "-c", hold]),
             ("gnome-terminal", ["--", "bash", "-c", hold]),
-            ("xfce4-terminal", ["-e", "bash -c " + repr(hold)]),
-            ("mate-terminal", ["-e", "bash -c " + repr(hold)]),
+            ("xfce4-terminal", ["-e", "bash -c " + shlex.quote(hold)]),
+            ("mate-terminal", ["-e", "bash -c " + shlex.quote(hold)]),
         ):
             if shutil.which(term):
-                subprocess.Popen([term] + args)
+                if self._spawn_detached(
+                    [term] + args, "A terminál nem indult el"
+                ):
+                    self._set_operation_status("Terminál megnyitva")
                 return
         QMessageBox.warning(
             self, "Terminál",
@@ -1320,23 +2054,35 @@ class HPControlCenter(QMainWindow):
             f"Futtasd kézzel:\n{cmd}")
 
 
-SOCKET_NAME = "hp-control-center-mint-singleton"
+SOCKET_NAME = f"hp-control-center-mint-singleton-{os.getuid()}"
 
 
 def _notify_running_instance() -> bool:
     """Ha már fut egy példány, szól neki, hogy hozza elő az ablakot."""
-    sock = QLocalSocket()
-    sock.connectToServer(SOCKET_NAME)
-    if sock.waitForConnected(300):
-        sock.write(b"show")
-        sock.flush()
-        sock.waitForBytesWritten(300)
-        sock.disconnectFromServer()
-        return True
+    for _attempt in range(3):
+        sock = QLocalSocket()
+        sock.connectToServer(SOCKET_NAME)
+        if sock.waitForConnected(300):
+            sock.write(b"show")
+            sock.flush()
+            sock.waitForBytesWritten(300)
+            sock.disconnectFromServer()
+            return True
+        sock.abort()
     return False
 
 
 if __name__ == "__main__":
+    # Wayland munkamenetben natív Wayland az alap, ha a qt6-wayland
+    # plugin megvan. Ha hiányzik, XWaylandre (xcb) esünk vissza a
+    # qt.qpa.plugin figyelmeztetés helyett; X11 alatt nem nyúlunk hozzá.
+    try:
+        _plugin_dirs = [
+            QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
+        ]
+    except Exception:
+        _plugin_dirs = []
+    apply_qt_platform_fallback(plugin_dirs=_plugin_dirs)
     app = QApplication(sys.argv)
     if _notify_running_instance():
         sys.exit(0)
@@ -1344,15 +2090,28 @@ if __name__ == "__main__":
     app.setQuitOnLastWindowClosed(False)
     win = HPControlCenter()
 
-    QLocalServer.removeServer(SOCKET_NAME)
-    server = QLocalServer()
-    server.listen(SOCKET_NAME)
+    server = QLocalServer(win)
+    if not server.listen(SOCKET_NAME):
+        # Versenyhelyzet: közben elindulhatott a másik példány. Előbb újra
+        # megpróbáljuk értesíteni; csak ha az sem sikerül, tekintjük a
+        # socketet stale-nek és próbálunk még egyszer listenelni.
+        if _notify_running_instance():
+            sys.exit(0)
+        QLocalServer.removeServer(SOCKET_NAME)
+        if not server.listen(SOCKET_NAME):
+            win._set_operation_status(
+                "Az egy-példány védelem nem indult el; a program ettől "
+                "még használható.",
+                error=True,
+            )
+    win._local_server = server
 
     def _on_second_instance():
-        conn = server.nextPendingConnection()
-        if conn is not None:
-            conn.close()
-        win.show()
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is not None:
+                conn.close()
+        win.showNormal()
         win.raise_()
         win.activateWindow()
 
